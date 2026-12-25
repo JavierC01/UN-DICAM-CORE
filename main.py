@@ -4,8 +4,8 @@ Uso:
     python main.py                                              # asistente paso a paso
     python main.py --config resultados/P-01_.../config_usada.json   # repetir un analisis sin preguntas
 
-El asistente pide la identificacion de la probeta, el video, sus medidas, calibra px/mm con dos puntos de
-distancia conocida, identifica la probeta en el video para generar la malla y ejecuta el analisis.
+El asistente pide la identificacion de la probeta y el video, calibra px/mm con dos puntos de distancia conocida,
+genera la malla de Delaunay y el contorno auxiliar, y entrega la carga vs desplazamiento de los puntos elegidos.
 """
 
 import argparse
@@ -23,7 +23,7 @@ import math
 
 import numpy as np
 
-from dic.analisis import AnalisisError, ConfigAnalisis, SerieCarga, ejecutar_analisis, sin_nan
+from dic.analisis import CORRELACION_MINIMA, AnalisisError, ConfigAnalisis, SerieCarga, ejecutar_analisis, sin_nan
 from dic.calibracion import calibrar
 from dic.fuentes import (
     FuenteError,
@@ -38,17 +38,16 @@ from dic.fuentes import (
 )
 from dic.cargas.importador import UNIDADES_CARGA, UNIDADES_TIEMPO, ImportacionCargaError, extraer_serie, leer_tabla
 from dic.consola import pedir_float, pedir_int, pedir_opcion, pedir_si_no, pedir_texto
-from dic.ensayos import ENSAYOS, obtener_ensayo
+from dic.ensayos import COMPONENTES, ENSAYOS, obtener_ensayo
 from dic.export import exportar_csv, exportar_jpg, exportar_pdf
-from dic.interactivo import dibujar_malla, marcar_puntos, marcar_rectangulo
-from dic.mallado import identificar_probeta
-from dic.probeta import MedidasProbeta
-from dic.strain import localizar_punto
+from dic.interactivo import marcar_rectangulo
+from dic.mallado import definir_contorno_auxiliar, elegir_puntos, identificar_probeta
 
 CARPETA_VIDEOS = RAIZ / "videos"
 CARPETA_CARGAS = RAIZ / "cargas"
 EXT_VIDEO = (".mp4", ".avi", ".mov", ".mkv", ".m4v", ".webm", ".3gp")
 EXT_CARGA = (".csv", ".txt", ".xlsx")
+VERSION_CONFIG = 2
 
 
 # ----------------------------------------------------------------------------- busqueda de archivos
@@ -102,50 +101,30 @@ def asistente() -> dict:
     paso(3, "Tipo de ensayo")
     tipo = pedir_opcion("Tipo de ensayo", [(t, e.nombre) for t, e in ENSAYOS.items()])
     ensayo = obtener_ensayo(tipo)
-    parametros = {}
-    if tipo == "cortante":
-        parametros["eje_carga"] = pedir_opcion("Direccion de la carga", [("y", "vertical (y)"), ("x", "horizontal (x)")])
-    elif tipo == "portico":
-        parametros["brazo_mm"] = pedir_float("Brazo: distancia de la carga al nudo (mm)")
 
-    paso(4, "Medidas de la probeta (mm)")
-    probeta = {
-        "ancho_mm": pedir_float("Ancho de la seccion (mm)"),
-        "espesor_mm": pedir_float("Espesor de la seccion (mm)"),
-        "long_calibre_mm": pedir_float("Longitud de calibre (mm)"),
-    }
-    print(f"   Area de la seccion: {probeta['ancho_mm'] * probeta['espesor_mm']:.3f} mm2")
-
-    paso(5, "Calibracion px -> mm")
+    paso(4, "Calibracion px -> mm")
     cal = calibrar(frame)
 
-    paso(6, "Identificacion de la probeta y malla de analisis")
+    paso(5, "Contorno de la probeta y malla de Delaunay")
     subset = pedir_int("Tamano de subset de correlacion (px, impar recomendado)", 31, 9, 201)
     malla, geometria = identificar_probeta(frame, subset)
 
-    paso(7, f"Puntos del extensometro virtual ({ensayo.nombre})")
-    fondo = dibujar_malla(frame, malla["poligono_px"], geometria.nodos, geometria.validos, geometria.triangulos)
-    while True:
-        print(f"   Marca {ensayo.n_puntos} puntos: {ensayo.puntos}. Deben quedar dentro de la malla verde.")
-        puntos = marcar_puntos(fondo, f"Ensayo de {ensayo.nombre}", ensayo.n_puntos)
-        fuera = [i + 1 for i, p in enumerate(puntos) if localizar_punto(p, geometria.nodos, geometria.triangulos) is None]
-        if not fuera:
-            break
-        print(f"   Los puntos {fuera} quedan fuera de la malla; marcalos de nuevo.")
+    paso(6, "Contorno auxiliar para desplazamientos grandes")
+    maximo_mm, auxiliar = definir_contorno_auxiliar(frame, geometria, cal.mm_por_px, ensayo.desplazamiento_max_mm)
+
+    paso(7, "Puntos a medir")
+    puntos = elegir_puntos(frame, malla, geometria, auxiliar, subset, ensayo)
+    opciones = list(COMPONENTES.items())
+    componente = pedir_opcion("Desplazamiento a graficar", opciones, 1 + list(COMPONENTES).index(ensayo.componente))
 
     paso(8, "Fuente de carga")
     carga = elegir_carga(frame)
 
     paso(9, "Parametros del analisis")
-    search_range = pedir_int("Rango de busqueda por frame (px, desplazamiento maximo esperado entre frames)", 20, 2, 200)
-    ajuste = None
-    if carga["fuente"] != "ninguna" and pedir_si_no("Calcular la propiedad del ensayo por ajuste lineal", True):
-        print(f"   Rango del ajuste como fraccion del valor maximo de {ensayo.respuesta.nombre.lower()} (zona elastica).")
-        fmin = pedir_float("Fraccion minima", 0.1, positivo=False)
-        fmax = pedir_float("Fraccion maxima", 0.4)
-        ajuste = {"fraccion_min": fmin, "fraccion_max": fmax}
+    search_range = pedir_int("Movimiento maximo entre dos imagenes analizadas (px)", 20, 2, 200)
 
     return {
+        "version_config": VERSION_CONFIG,
         "id_probeta": id_probeta,
         "descripcion": descripcion,
         "fuente": fuente,
@@ -155,10 +134,10 @@ def asistente() -> dict:
             "long_calibracion_mm": cal.distancia_mm,
             "px_por_mm": cal.px_por_mm,
         },
-        "probeta": probeta,
         "malla": malla,
-        "analisis": {"subset_size": subset, "search_range": search_range},
-        "ensayo": {"tipo": tipo, "parametros": parametros, "puntos_px": puntos, "ajuste": ajuste},
+        "contorno_auxiliar": {"desplazamiento_max_mm": maximo_mm},
+        "analisis": {"subset_size": subset, "search_range": search_range, "correlacion_minima": CORRELACION_MINIMA},
+        "ensayo": {"tipo": tipo, "puntos": puntos, "componente": componente},
         "carga": carga,
     }
 
@@ -247,7 +226,7 @@ def elegir_camara(camaras) -> tuple[dict, np.ndarray]:
 def elegir_carga(frame) -> dict:
     fuente = pedir_opcion(
         "De donde se obtiene la carga",
-        [("ninguna", "sin carga (solo desplazamientos y deformaciones)"),
+        [("ninguna", "sin carga (solo desplazamiento vs tiempo)"),
          ("archivo", "archivo exportado por la maquina (CSV/TXT/XLSX)"),
          ("ocr", "lectura de la pantalla de la maquina en el video (OCR)")],
     )
@@ -300,9 +279,12 @@ def cargar_serie(carga: dict) -> SerieCarga:
 
 
 def construir_config(cfg: dict) -> ConfigAnalisis:
-    cal, prob, malla, an, ens, carga, fte = (
-        cfg[k] for k in ("calibracion", "probeta", "malla", "analisis", "ensayo", "carga", "fuente")
-    )
+    if cfg.get("version_config") != VERSION_CONFIG:
+        raise ValueError(
+            "config_usada.json es de una version anterior, que media deformaciones. Ejecuta el asistente de nuevo para "
+            "marcar el contorno y los puntos."
+        )
+    cal, malla, an, ens, carga, fte = (cfg[k] for k in ("calibracion", "malla", "analisis", "ensayo", "carga", "fuente"))
     camara = fte["tipo"] == "camara"
     return ConfigAnalisis(
         fuente=int(fte["indice"]) if camara else fte["ruta"],
@@ -310,23 +292,16 @@ def construir_config(cfg: dict) -> ConfigAnalisis:
         frame_inicio=0 if camara else int(fte["frame_inicio"]),
         frame_fin=None if camara else fte.get("frame_fin"),
         duracion_s=float(fte.get("duracion_s", 10.0)),
-        medidas=MedidasProbeta(
-            long_calibracion_px=float(cal["long_calibracion_px"]),
-            long_calibracion_mm=float(cal["long_calibracion_mm"]),
-            ancho_mm=float(prob["ancho_mm"]),
-            espesor_mm=float(prob["espesor_mm"]),
-            long_calibre_mm=float(prob["long_calibre_mm"]),
-        ),
+        mm_por_px=float(cal["long_calibracion_mm"]) / float(cal["long_calibracion_px"]),
         poligono=malla["poligono_px"],
-        filas=int(malla["filas"]),
-        columnas=int(malla["columnas"]),
-        subset_malla=int(malla["subset_size"]),
+        paso_malla=float(malla["separacion_px"]),
+        desplazamiento_max_mm=float(cfg["contorno_auxiliar"]["desplazamiento_max_mm"]),
         subset_size=int(an["subset_size"]),
         search_range=int(an["search_range"]),
+        correlacion_minima=float(an.get("correlacion_minima", CORRELACION_MINIMA)),
         tipo_ensayo=ens["tipo"],
-        parametros_ensayo=ens.get("parametros") or {},
-        puntos_ensayo=ens.get("puntos_px"),
-        ajuste=ens.get("ajuste"),
+        puntos=ens["puntos"],
+        componente=ens.get("componente"),
         fuente_carga=carga["fuente"],
         roi_carga=carga.get("roi"),
         serie_carga=cargar_serie(carga) if carga["fuente"] == "archivo" else None,
@@ -386,10 +361,8 @@ def main() -> int:
         f"\nListo. {len(data['frames'])} imagenes analizadas a {video['datos_por_segundo_reales']:.4g} datos/s, "
         f"correlacion media {data['coef_correlacion_medio']:.3f}"
     )
-    ajuste = (data.get("ensayo") or {}).get("ajuste")
-    if ajuste:
-        prop = data["ensayo"]["propiedad"]
-        print(f"   {prop['nombre']}: {ajuste['pendiente']:.4g} {prop['unidad']} (R2 = {ajuste['r2']:.4f})")
+    for nombre, m in data["desplazamiento_max_mm"].items():
+        print(f"   {nombre}: maximo x = {m['x']:.2f} mm, y = {m['y']:.2f} mm, resultante = {m['resultante']:.2f} mm")
     for a in data["advertencias"]:
         print(f"   ADVERTENCIA: {a}")
     print(f"Resultados en: {salida}")

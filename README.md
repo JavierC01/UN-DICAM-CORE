@@ -28,25 +28,42 @@ El asistente pregunta paso a paso (Enter acepta el valor entre `[corchetes]`):
      exacto se usa el valor más cercano y se informa.
    - *Cámara en vivo*: se elige la cámara (si hay varias), los datos por segundo y la duración. La captura arranca al
      final del asistente (Enter), se guarda en memoria con el tiempo real de cada imagen y después se analiza.
-3. **Tipo de ensayo**: tracción, compresión, flexión, cortante o pórtico.
-4. **Medidas de la probeta**: ancho, espesor y longitud de calibre en mm.
-5. **Calibración**: marca con el mouse dos puntos cuya distancia real conozcas y escribe esa distancia en mm.
+3. **Tipo de ensayo**: tracción, compresión, flexión, cortante/conexión o pórtico. Solo cambia los valores sugeridos.
+4. **Calibración**: marca con el mouse dos puntos cuya distancia real conozcas y escribe esa distancia en mm.
    La herramienta calcula px/mm y muestra la línea para confirmar.
-6. **Identificación de la probeta en el video**: contornea la zona a analizar, elige filas × columnas de nodos y
-   revisa la vista previa de la malla (nodos verdes = válidos, rojos = fuera de la zona).
-7. **Extensómetro virtual**: marca los puntos que pide el ensayo, dentro de la malla.
+5. **Contorno y malla de Delaunay**: contornea la probeta siguiendo su borde y elige la separación entre nodos. Los
+   nodos rojos no se pueden rastrear (poca textura).
+6. **Contorno auxiliar**: escribe el desplazamiento máximo esperado en mm, con algo de margen (300 mm sugeridos para un
+   pórtico que llega a 250 mm). La herramienta avisa si ese espacio no cabe en la imagen.
+7. **Puntos a medir**: marca los puntos que necesites (P1, P2, ...) y elige qué desplazamiento va en la curva:
+   horizontal, vertical o resultante. El CSV siempre trae los tres.
 8. **Carga**: ninguna, archivo de la máquina (`cargas/`, CSV/TXT/XLSX) u OCR de la pantalla.
-9. **Parámetros**: rango de búsqueda y rango del ajuste lineal para la propiedad (p. ej. módulo de elasticidad).
+9. **Movimiento máximo entre dos imágenes analizadas** (px). Si la probeta se mueve rápido, pide más datos por segundo
+   o sube este valor.
 
 En las ventanas: clic izquierdo agrega un punto, clic derecho o Backspace deshace, Enter acepta, R repite la vista previa
 y Esc cancela.
 
-Resultados en `resultados/<id>_<fecha>/`: `resultados.csv`, `resultados.json`, `reporte.pdf`, `resumen.jpg`,
-mapas `mapa_xx/yy/xy.jpg` y `config_usada.json`. Para repetir un análisis sin volver a marcar nada:
+Resultados en `resultados/<id>_<fecha>/`: `resultados.csv`, `resultados.json`, `reporte.pdf`, `resumen.jpg` (curva carga
+vs desplazamiento), `malla_inicial.jpg`, `malla_final.jpg` y `config_usada.json`. Para repetir un análisis sin volver a
+marcar nada (los `config_usada.json` anteriores a la versión 2 no sirven, porque medían deformaciones):
 
 ```powershell
 .venv\Scripts\python main.py --config resultados\P-01_20261108_120000\config_usada.json
 ```
+
+## Cómo funciona
+
+1. **Malla.** Se colocan nodos sobre el contorno, en su interior y en cada punto elegido, y se unen con triangulación de
+   Delaunay. Si un lado del contorno no queda como arista, se parte hasta que aparece; así la malla cubre toda la
+   probeta sin cruzar huecos. En los nodos del borde solo se comparan los píxeles que pertenecen a la probeta.
+2. **Seguimiento.** Cada nodo se compara siempre con la imagen de referencia, pero se busca alrededor de su última
+   posición. La plantilla se gira con la rotación local de la malla, porque un pórtico que se desplaza también gira.
+3. **Contorno auxiliar.** Es el contorno inicial ampliado hacia afuera. Una lectura fuera de él se descarta, y si la
+   probeta se pierde se la busca de nuevo dentro de ese alcance.
+4. **Resultado.** El desplazamiento de cada punto es el del nodo colocado en él, sin interpolar. Signos: x positivo a la
+   derecha, y positivo hacia abajo. Si un punto no se puede leer en una imagen (correlación menor que 0,6), su dato
+   queda vacío y se informa en las advertencias.
 
 ## Estructura
 
@@ -54,14 +71,16 @@ mapas `mapa_xx/yy/xy.jpg` y `config_usada.json`. Para repetir un análisis sin v
 |---|---|
 | `main.py` | Asistente, ejecución y exportación |
 | `dic/calibracion.py` | Calibración px ↔ mm con dos puntos de distancia conocida |
-| `dic/mallado.py` | Identificación de la probeta y generación de la malla con vista previa |
+| `dic/mallado.py` | Pasos del asistente: contorno, malla, contorno auxiliar y puntos |
+| `dic/rastreo.py` | Malla de Delaunay y contorno auxiliar en offset |
+| `dic/seguimiento.py` | Seguimiento de los nodos con desplazamientos y giros grandes |
+| `dic/correlation.py`, `displacement.py` | ZNCC con máscara (numba) y refinamiento subpíxel |
 | `dic/analisis.py` | Análisis completo del video |
 | `dic/fuentes.py` | Detección de cámaras, descomposición del video a N datos/s y captura en vivo |
-| `dic/correlation.py`, `displacement.py`, `pipeline.py` | Motor DIC: ZNCC (numba), búsqueda y refinamiento subpíxel |
-| `dic/rastreo.py`, `strain.py`, `probeta.py` | Malla, triangulación, deformaciones CST, escala y esfuerzo |
-| `dic/ensayos/` | Tipos de ensayo y ajuste lineal |
+| `dic/ensayos.py` | Valores sugeridos por tipo de ensayo |
 | `dic/cargas/` | Importación y sincronización de la carga de la máquina |
 | `dic/ocr.py` | Lectura de carga por OCR |
-| `dic/mapas.py`, `export.py` | Mapas de deformación y exportación CSV/PDF/JPG |
+| `dic/mapas.py`, `export.py` | Vistas de la malla y exportación CSV/PDF/JPG |
 | `dic/interactivo.py`, `consola.py` | Ventanas de marcación y preguntas por consola |
+| `tests/` | Pruebas con videos sintéticos (`pip install pytest`, luego `python -m pytest`) |
 | `videos/`, `cargas/` | Carpetas sugeridas para los videos y los archivos de la máquina |

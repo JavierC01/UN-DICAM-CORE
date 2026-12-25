@@ -2,7 +2,9 @@
 
 import io
 import json
+import math
 from pathlib import Path
+from xml.sax.saxutils import escape
 
 import matplotlib
 
@@ -10,110 +12,78 @@ matplotlib.use("Agg")
 
 import matplotlib.pyplot as plt
 import pandas as pd
+from reportlab.lib import colors
 from reportlab.lib.pagesizes import A4
 from reportlab.lib.styles import getSampleStyleSheet
 from reportlab.lib.units import cm
-from reportlab.platypus import Image, Paragraph, Preformatted, SimpleDocTemplate, Spacer
+from reportlab.platypus import Image, Paragraph, Preformatted, SimpleDocTemplate, Spacer, Table
 
-COLUMNAS = [
-    ("frame", "frame"),
-    ("tiempo_s", "tiempo_s"),
-    ("u_mm", "u_centro_mm"),
-    ("v_mm", "v_centro_mm"),
-    ("eps_xx", "eps_xx_medio"),
-    ("eps_yy", "eps_yy_medio"),
-    ("eps_xy", "eps_xy_medio"),
-    ("carga_n", "carga_N"),
-    ("esfuerzo_mpa", "esfuerzo_axial_MPa"),
-    ("medida_ensayo", "medida_ensayo"),
-    ("respuesta_ensayo", "respuesta_ensayo"),
-    ("coef_correlacion", "coef_correlacion"),
-    ("nodos_perdidos", "nodos_perdidos"),
-]
+NOMBRE_COMPONENTE = {"x": "horizontal", "y": "vertical", "resultante": "resultante"}
+MARCAS = "os^Dv*XP"
 
 
 def exportar_csv(data: dict) -> str:
-    """Tabla por frame; los metadatos van como comentarios '#' al inicio (pandas.read_csv(comment='#'))."""
-    ensayo = data.get("ensayo")
-    encabezado = [f"# {linea}" for linea in json.dumps(data.get("metadatos", {}), ensure_ascii=False, indent=1).splitlines()]
-    if ensayo:
-        encabezado.append(
-            f"# medida_ensayo = {ensayo['medida']['nombre']} [{ensayo['medida']['unidad']}]; "
-            f"respuesta_ensayo = {ensayo['respuesta']['nombre']} [{ensayo['respuesta']['unidad']}]"
-        )
-    encabezado += [f"# ADVERTENCIA: {a}" for a in data.get("advertencias", [])]
-    tabla = pd.DataFrame(data.get("frames", []))
-    tabla = tabla.reindex(columns=[c for c, _ in COLUMNAS]).rename(columns=dict(COLUMNAS))
-    return "\n".join(encabezado) + "\n" + tabla.to_csv(index=False)
-
-
-def _curva(ax, curva: dict, titulo: str, xlabel: str, ylabel: str, ajuste: dict | None = None) -> None:
-    puntos = [(x, y) for x, y in zip(curva.get("x", []), curva.get("y", [])) if x is not None and y is not None]
-    if puntos:
-        xs, ys = zip(*puntos)
-        ax.plot(xs, ys, "o-", markersize=3)
-        if ajuste:
-            ax.plot(xs, [ajuste["pendiente"] * x + ajuste["intercepto"] for x in xs], "r--", linewidth=1, label="ajuste")
-            ax.legend(fontsize=7)
-    else:
-        ax.text(0.5, 0.5, "Sin datos validos", ha="center", va="center", transform=ax.transAxes, color="red")
-    ax.set_title(titulo, fontsize=9)
-    ax.set_xlabel(xlabel, fontsize=8)
-    ax.set_ylabel(ylabel, fontsize=8)
-    ax.tick_params(labelsize=7)
-    ax.grid(alpha=0.3)
+    """Tabla por imagen; los metadatos van como comentarios '#' al inicio (pandas.read_csv(comment='#'))."""
+    encabezado = [f"# {linea}" for linea in json.dumps(data["metadatos"], ensure_ascii=False, indent=1).splitlines()]
+    encabezado += [f"# ADVERTENCIA: {a}" for a in data["advertencias"]]
+    filas = []
+    for f in data["frames"]:
+        fila = {"frame": f["frame"], "tiempo_s": f["tiempo_s"], "carga_N": f["carga_n"]}
+        for nombre, p in f["puntos"].items():
+            fila |= {
+                f"{nombre}_ux_mm": p["x"],
+                f"{nombre}_uy_mm": p["y"],
+                f"{nombre}_resultante_mm": p["resultante"],
+                f"{nombre}_correlacion": p["coef_correlacion"],
+            }
+        filas.append(fila | {"correlacion_malla": f["coef_correlacion"], "nodos_perdidos": f["nodos_perdidos"]})
+    return "\n".join(encabezado) + "\n" + pd.DataFrame(filas).to_csv(index=False)
 
 
 def figura_curvas(data: dict) -> bytes:
-    ensayo = data.get("ensayo")
-    n = 3 if ensayo else 2
-    fig, axes = plt.subplots(1, n, figsize=(4.2 * n, 3.6))
-    _curva(axes[0], data["curva_desplaz_carga"], "Carga - desplazamiento", "Desplazamiento nodo central [mm]", "Carga [N]")
-    _curva(axes[1], data["curva_esfuerzo_strain"], "Esfuerzo - deformacion", "eps_yy medio [-]", "Esfuerzo axial [MPa]")
-    if ensayo:
-        _curva(
-            axes[2],
-            ensayo["curva"],
-            f"Ensayo de {ensayo['nombre']}",
-            f"{ensayo['medida']['nombre']} [{ensayo['medida']['unidad']}]",
-            f"{ensayo['respuesta']['nombre']} [{ensayo['respuesta']['unidad']}]",
-            ensayo.get("ajuste"),
-        )
+    """Carga vs desplazamiento, una curva por punto. Sin carga, desplazamiento vs tiempo."""
+    con_carga = data["carga"]["fuente"] != "ninguna"
+    desplazamiento = f"Desplazamiento {NOMBRE_COMPONENTE[data['componente']]} [mm]"
+    tiempos = [f["tiempo_s"] for f in data["frames"]]
+    fig, ax = plt.subplots(figsize=(8, 4.8))
+    hay_datos = False
+    for n, curva in enumerate(data["curvas_carga_desplazamiento"]):
+        x, y = (curva["x"], curva["y"]) if con_carga else (tiempos, curva["x"])
+        hay_datos |= any(math.isfinite(a) and math.isfinite(b) for a, b in zip(x, y))
+        # los datos faltantes (NaN) cortan la linea: no se une lo que no se midio
+        ax.plot(x, y, marker=MARCAS[n % len(MARCAS)], markersize=3.5, linewidth=1.4, label=curva["punto"])
+    if hay_datos:
+        ax.legend(title="Punto", fontsize=8)
+    else:
+        ax.text(0.5, 0.5, "Sin datos validos", ha="center", va="center", transform=ax.transAxes, color="red")
+    ax.set_title("Carga - desplazamiento" if con_carga else "Desplazamiento - tiempo (sin carga)")
+    ax.set_xlabel(desplazamiento if con_carga else "Tiempo [s]")
+    ax.set_ylabel("Carga [N]" if con_carga else desplazamiento)
+    ax.grid(alpha=0.3)
     fig.tight_layout()
     buffer = io.BytesIO()
-    fig.savefig(buffer, format="jpg", dpi=130)
+    fig.savefig(buffer, format="jpg", dpi=150)
     plt.close(fig)
     return buffer.getvalue()
 
 
-def _rutas_mapas(data: dict, storage_dir: Path) -> list[Path]:
-    rutas = []
-    for clave in ("mapa_xx_path", "mapa_yy_path", "mapa_xy_path"):
-        relativa = data.get(clave, "").removeprefix("/storage/")
-        ruta = storage_dir / relativa
-        if relativa and ruta.is_file():
-            rutas.append(ruta)
-    return rutas
-
-
-def exportar_jpg(data: dict, storage_dir: Path) -> bytes:
-    """Una sola imagen con las curvas arriba y los mapas de deformacion abajo."""
-    curvas = plt.imread(io.BytesIO(figura_curvas(data)), format="jpg")
-    mapas = [plt.imread(r) for r in _rutas_mapas(data, storage_dir)]
-    fig = plt.figure(figsize=(13, 9))
+def exportar_jpg(data: dict, carpeta: Path) -> bytes:
+    """Una sola imagen con la curva arriba y la malla inicial y final abajo."""
+    fig = plt.figure(figsize=(12, 12))
     ax = fig.add_subplot(2, 1, 1)
-    ax.imshow(curvas)
+    ax.imshow(plt.imread(io.BytesIO(figura_curvas(data)), format="jpg"))
     ax.axis("off")
-    for i, mapa in enumerate(mapas):
-        ax = fig.add_subplot(2, max(3, len(mapas)), max(3, len(mapas)) + i + 1)
-        ax.imshow(mapa)
+    for i, (vista, titulo) in enumerate(zip(data["vistas"], ("Malla inicial y contorno auxiliar", "Malla en la ultima imagen"))):
+        ax = fig.add_subplot(2, 2, 3 + i)
+        ax.imshow(plt.imread(carpeta / vista))
+        ax.set_title(titulo, fontsize=10)
         ax.axis("off")
-    meta = data.get("metadatos", {})
+    meta = data["metadatos"]
     fig.suptitle(
-        f"UN-DICAM {meta.get('software', {}).get('version', '')} · {meta.get('fecha_utc', '')} · "
-        f"video sha256 {str(meta.get('video', {}).get('sha256'))[:12]}",
+        f"UN-DICAM {meta['software']['version']} · {meta['fecha_utc']} · video sha256 {str(meta['video'].get('sha256'))[:12]}",
         fontsize=9,
     )
+    fig.tight_layout()
     buffer = io.BytesIO()
     fig.savefig(buffer, format="jpg", dpi=110)
     plt.close(fig)
@@ -121,53 +91,47 @@ def exportar_jpg(data: dict, storage_dir: Path) -> bytes:
 
 
 def _fmt(valor, decimales: int = 4) -> str:
-    return "sin dato" if valor is None else f"{valor:.{decimales}g}"
+    return "sin dato" if valor is None or not math.isfinite(valor) else f"{valor:.{decimales}g}"
 
 
-def exportar_pdf(data: dict, storage_dir: Path, nombre_proyecto: str) -> bytes:
+def exportar_pdf(data: dict, carpeta: Path, nombre_proyecto: str) -> bytes:
     estilos = getSampleStyleSheet()
     buffer = io.BytesIO()
     doc = SimpleDocTemplate(buffer, pagesize=A4, leftMargin=1.8 * cm, rightMargin=1.8 * cm, title=f"UN-DICAM {nombre_proyecto}")
     ancho = A4[0] - 3.6 * cm
     historia = [Paragraph(f"Reporte DIC 2D - {nombre_proyecto}", estilos["Title"])]
 
-    ensayo = data.get("ensayo")
+    carga, ensayo = data["carga"], data["metadatos"]["ensayo"]
     resumen = [
-        f"Esfuerzo axial maximo: {_fmt(data.get('esfuerzo_max_mpa'))} MPa",
-        f"Deformacion eps_yy maxima: {_fmt(data.get('strain_max'))}",
-        f"Coeficiente de correlacion medio: {_fmt(data.get('coef_correlacion_medio'), 3)}",
-        f"Fuente de carga: {data.get('carga', {}).get('fuente', 'sin dato')} "
-        f"({data.get('carga', {}).get('frames_con_carga', 0)} frames con carga)",
+        f"Ensayo: {ensayo['nombre']}",
+        f"Fuente de carga: {carga['fuente']} ({carga['frames_con_carga']} de {len(data['frames'])} imagenes con carga)",
+        f"Carga maxima: {_fmt(data['carga_max_n'])} N",
+        f"Coeficiente de correlacion medio: {_fmt(data['coef_correlacion_medio'], 3)}",
+        "Signos: x positivo hacia la derecha, y positivo hacia abajo.",
     ]
-    if ensayo:
-        resumen.append(f"Ensayo: {ensayo['nombre']}")
-        ajuste = ensayo.get("ajuste")
-        if ajuste:
-            resumen.append(
-                f"{ensayo['propiedad']['nombre']}: {_fmt(ajuste['pendiente'])} {ensayo['propiedad']['unidad']} "
-                f"(R² = {_fmt(ajuste['r2'], 4)}, {ajuste['n_puntos']} puntos, rango {ajuste['rango']})"
-            )
-        else:
-            resumen.append(f"{ensayo['propiedad']['nombre']}: no calculado (define ensayo.ajuste en config.json)")
     historia += [Paragraph("Resumen", estilos["Heading2"])] + [Paragraph(t, estilos["Normal"]) for t in resumen]
 
-    if data.get("advertencias"):
+    filas = [["Punto", "x maximo [mm]", "y maximo [mm]", "Resultante maxima [mm]"]]
+    filas += [[n, _fmt(m["x"]), _fmt(m["y"]), _fmt(m["resultante"])] for n, m in data["desplazamiento_max_mm"].items()]
+    tabla = Table(filas, hAlign="LEFT")
+    tabla.setStyle([("GRID", (0, 0), (-1, -1), 0.4, colors.grey), ("BACKGROUND", (0, 0), (-1, 0), colors.whitesmoke)])
+    historia += [Paragraph("Desplazamiento maximo por punto", estilos["Heading2"]), tabla]
+
+    if data["advertencias"]:
         historia.append(Paragraph("Advertencias", estilos["Heading2"]))
-        historia += [Paragraph(f"• {a}", estilos["Normal"]) for a in data["advertencias"]]
+        historia += [Paragraph(f"• {escape(a)}", estilos["Normal"]) for a in data["advertencias"]]
 
-    curvas = figura_curvas(data)
-    historia += [Paragraph("Curvas", estilos["Heading2"]), Image(io.BytesIO(curvas), width=ancho, height=ancho * 3.6 / (4.2 * (3 if ensayo else 2)))]
-
-    mapas = _rutas_mapas(data, storage_dir)
-    if mapas:
-        historia.append(Paragraph("Mapas de deformacion (ultimo frame)", estilos["Heading2"]))
-        for ruta in mapas:
-            historia.append(Image(str(ruta), width=ancho * 0.6, height=ancho * 0.6, kind="proportional"))
+    historia += [
+        Paragraph("Curva", estilos["Heading2"]),
+        Image(io.BytesIO(figura_curvas(data)), width=ancho, height=ancho * 0.6),
+        Paragraph("Malla inicial y en la ultima imagen", estilos["Heading2"]),
+    ]
+    historia += [Image(str(carpeta / v), width=ancho * 0.75, height=ancho * 0.6, kind="proportional") for v in data["vistas"]]
 
     historia += [
         Spacer(1, 0.4 * cm),
         Paragraph("Metadatos de reproducibilidad", estilos["Heading2"]),
-        Preformatted(json.dumps(data.get("metadatos", {}), ensure_ascii=False, indent=1), estilos["Code"]),
+        Preformatted(json.dumps(data["metadatos"], ensure_ascii=False, indent=1), estilos["Code"]),
     ]
     doc.build(historia)
     return buffer.getvalue()

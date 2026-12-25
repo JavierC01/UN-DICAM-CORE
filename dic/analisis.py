@@ -1,4 +1,4 @@
-"""Analisis DIC completo: rastreo imagen a imagen, deformaciones, carga, ensayo y metadatos.
+"""Analisis DIC completo: seguimiento de la malla, desplazamiento de los puntos elegidos, carga y metadatos.
 
 Version independiente (sin base de datos ni Celery) de la tarea process_full_analysis original.
 """
@@ -13,7 +13,7 @@ import cv2
 import numpy as np
 
 from dic.cargas.sincronizacion import cargas_en_frames
-from dic.ensayos import ajuste_lineal, obtener_ensayo
+from dic.ensayos import COMPONENTES, obtener_ensayo
 from dic.fuentes import (
     FuenteError,
     capturar_camara,
@@ -23,14 +23,13 @@ from dic.fuentes import (
     paso_frames,
     sha256_archivo,
 )
-from dic.mapas import guardar_mapa
+from dic.mapas import guardar_vista
 from dic.ocr import extract_load_value
-from dic.pipeline import procesar_par_frames
-from dic.probeta import MedidasProbeta, Probeta
-from dic.rastreo import construir_malla, preparar_geometria
-from dic.strain import interpolar_desplazamiento, localizar_punto
+from dic.rastreo import construir_malla, contorno_auxiliar
+from dic.seguimiento import Rastreador
 
-VERSION = "1.1.0"
+VERSION = "2.0.0"
+CORRELACION_MINIMA = 0.6  # por debajo, la lectura de un nodo se descarta
 
 Progreso = Callable[[int, int], None]
 
@@ -54,21 +53,20 @@ class SerieCarga:
 @dataclass
 class ConfigAnalisis:
     fuente: int | str  # indice de camara (int) o ruta de video (str)
-    medidas: MedidasProbeta
+    mm_por_px: float
     poligono: list[dict[str, float]]
+    puntos: list[dict]  # puntos a medir: {"x", "y"} en px de la imagen de referencia y "nombre" opcional
+    desplazamiento_max_mm: float  # offset del contorno auxiliar
     datos_por_segundo: float | None = None  # None: todos los frames del video
     frame_inicio: int = 0  # solo video
     frame_fin: int | None = None  # solo video; None = ultimo frame
     duracion_s: float = 10.0  # solo camara
-    filas: int = 3
-    columnas: int = 3
-    subset_malla: int = 32
-    subset_size: int = 32
-    search_range: int = 20
-    tipo_ensayo: str = "traccion"
-    parametros_ensayo: dict = field(default_factory=dict)
-    puntos_ensayo: list[dict[str, float]] | None = None
-    ajuste: dict | None = None
+    paso_malla: float = 30.0  # separacion entre nodos (px)
+    subset_size: int = 31
+    search_range: int = 20  # movimiento maximo entre dos imagenes analizadas (px)
+    correlacion_minima: float = CORRELACION_MINIMA
+    tipo_ensayo: str = "portico"
+    componente: str | None = None  # x | y | resultante; None = la sugerida para el ensayo
     fuente_carga: str = "ninguna"  # ninguna | ocr | archivo
     roi_carga: dict | None = None
     serie_carga: SerieCarga | None = None
@@ -89,16 +87,10 @@ def sin_nan(valor):
     return valor
 
 
-def _max_finito(valores: list[float]) -> float:
+def _max_absoluto(valores: list[float]) -> float:
+    """El valor de mayor magnitud, con su signo."""
     finitos = [v for v in valores if math.isfinite(v)]
-    return max(finitos) if finitos else math.nan
-
-
-def _paso_px(nodos: list[dict], columnas: int) -> dict:
-    return {
-        "x": nodos[1]["x"] - nodos[0]["x"] if columnas > 1 else None,
-        "y": nodos[columnas]["y"] - nodos[0]["y"] if len(nodos) > columnas else None,
-    }
+    return max(finitos, key=abs) if finitos else math.nan
 
 
 def _preparar_muestras(cfg: ConfigAnalisis, progreso_captura: Progreso | None):
@@ -157,24 +149,30 @@ def ejecutar_analisis(
 ) -> dict:
     """Ejecuta el analisis completo, guarda los mapas en output_dir y devuelve el diccionario de resultados."""
     advertencias: list[str] = []
-    probeta = Probeta(cfg.medidas)
-    ensayo = obtener_ensayo(cfg.tipo_ensayo)
     try:
-        ensayo.validar_parametros(cfg.parametros_ensayo)
+        ensayo = obtener_ensayo(cfg.tipo_ensayo)
     except ValueError as exc:
         raise AnalisisError(str(exc)) from exc
-    if len(cfg.poligono) < 3:
-        raise AnalisisError("El poligono de la region de interes necesita al menos 3 puntos")
+    componente = cfg.componente or ensayo.componente
+    if componente not in COMPONENTES:
+        raise AnalisisError(f"Componente desconocida: {componente}. Opciones: {', '.join(COMPONENTES)}")
+    if not cfg.mm_por_px > 0:
+        raise AnalisisError("La calibracion debe dar una escala mayor que cero")
+    if not cfg.puntos:
+        raise AnalisisError("Elige al menos un punto para medir su desplazamiento")
+    nombres = [p.get("nombre") or f"P{i}" for i, p in enumerate(cfg.puntos, 1)]
+    if len(set(nombres)) != len(nombres):
+        raise AnalisisError("Los nombres de los puntos no se pueden repetir")
     if cfg.fuente_carga == "archivo" and cfg.serie_carga is None:
         raise AnalisisError("La fuente de carga es 'archivo' pero no se cargo ningun archivo de la maquina")
     if cfg.fuente_carga == "ocr" and not cfg.roi_carga:
         raise AnalisisError("La fuente de carga es 'ocr' pero no hay roi de la pantalla de carga")
     if cfg.fuente_carga == "ninguna":
-        advertencias.append("Sin fuente de carga configurada: carga y esfuerzo quedan nulos")
+        advertencias.append("Sin fuente de carga: se grafica desplazamiento vs tiempo en lugar de carga vs desplazamiento")
 
     try:
         muestras, total, info_fuente = _preparar_muestras(cfg, progreso_captura)
-        _, _, ref_frame = next(muestras)
+        indice_ref, _, ref_frame = next(muestras)
     except FuenteError as exc:
         raise AnalisisError(str(exc)) from exc
     except StopIteration as exc:
@@ -182,84 +180,90 @@ def ejecutar_analisis(
     imagen_ref = cv2.cvtColor(ref_frame, cv2.COLOR_BGR2GRAY)
     alto, ancho = imagen_ref.shape
 
-    # Malla de rastreo sobre el poligono marcado
+    # Malla de Delaunay con un nodo en cada punto elegido, y contorno auxiliar donde se busca la probeta
     try:
-        malla = construir_malla(ancho, alto, cfg.poligono, cfg.filas, cfg.columnas, cfg.subset_malla)
-        geometria = preparar_geometria(malla.nodos, malla.validos, cfg.poligono, ancho, alto, cfg.subset_size)
+        geometria = construir_malla(imagen_ref, cfg.poligono, cfg.paso_malla, cfg.subset_size, cfg.puntos)
+        auxiliar = contorno_auxiliar(geometria.mascara, cfg.desplazamiento_max_mm / cfg.mm_por_px)
     except ValueError as exc:
         raise AnalisisError(str(exc)) from exc
     invalidos = geometria.validos.count(False)
     if invalidos:
         advertencias.append(
-            f"{invalidos} de {len(geometria.nodos)} nodos quedan fuera de la region para un subset de "
-            f"{cfg.subset_size} px y no se rastrean"
+            f"{invalidos} de {len(geometria.nodos)} nodos no se rastrean: poca textura o poca probeta dentro de un "
+            f"subset de {cfg.subset_size} px"
         )
-
-    # Extensometro virtual del ensayo
-    ubicaciones = None
-    puntos_ensayo_mm = []
-    if cfg.puntos_ensayo and len(cfg.puntos_ensayo) == ensayo.n_puntos:
-        ubicaciones = [localizar_punto(p, geometria.nodos, geometria.triangulos) for p in cfg.puntos_ensayo]
-        if any(u is None for u in ubicaciones):
-            advertencias.append("Algun punto del extensometro virtual quedo fuera de la malla valida; su medida es nula")
-        puntos_ensayo_mm = [(p["x"] * probeta.mm_por_px, p["y"] * probeta.mm_por_px) for p in cfg.puntos_ensayo]
-    else:
+    sin_textura = [n for n, i in zip(nombres, geometria.puntos) if not geometria.validos[i]]
+    if len(sin_textura) == len(nombres):
+        raise AnalisisError("Ninguno de los puntos elegidos tiene textura suficiente alrededor para rastrearlo")
+    if sin_textura:
+        advertencias.append(f"Sin textura suficiente para medir en: {', '.join(sin_textura)}")
+    cortos = [f"{lado} {m * cfg.mm_por_px:.0f} mm" for lado, m in auxiliar.margenes_px.items() if m < auxiliar.offset_px]
+    if cortos:
         advertencias.append(
-            f"No se marcaron los {ensayo.n_puntos} puntos del ensayo de {ensayo.nombre} ({ensayo.puntos}); "
-            "no hay curva del ensayo ni propiedad"
+            f"El contorno auxiliar ({cfg.desplazamiento_max_mm:g} mm) no cabe completo en la imagen. Espacio disponible: "
+            f"{', '.join(cortos)}. Si la probeta sale del encuadre por ahi, se pierde la lectura"
         )
 
+    rastreador = Rastreador(
+        imagen_ref, geometria, auxiliar, cfg.subset_size, cfg.search_range, cfg.correlacion_minima
+    )
     frames: list[dict] = []
     fallos_ocr = 0
-    no_rastreados = 0
-    ultimo_campo = None
+    fuera_del_contorno = 0
+    ultima = None  # (imagen, resultado) de la ultima imagen con lecturas
+
+    def registrar(indice: int, tiempo_s: float, frame: np.ndarray, resultado) -> None:
+        nonlocal fallos_ocr
+        carga_n = math.nan
+        if cfg.fuente_carga == "ocr":
+            try:
+                carga_n = extract_load_value(frame, cfg.roi_carga)
+            except Exception:
+                fallos_ocr += 1  # se descarta el punto; nunca se reemplaza por 0
+        puntos = {}
+        for nombre, i in zip(nombres, geometria.puntos):
+            lectura = resultado.nodos[i] if resultado else None
+            ux, uy, coef = math.nan, math.nan, math.nan
+            if lectura:
+                ux, uy, coef = lectura.u_px * cfg.mm_por_px, lectura.v_px * cfg.mm_por_px, lectura.coef_correlacion
+            elif resultado is None and geometria.validos[i]:
+                ux, uy, coef = 0.0, 0.0, 1.0  # imagen de referencia: desplazamiento cero por definicion
+            puntos[nombre] = {"x": ux, "y": uy, "resultante": math.hypot(ux, uy), "coef_correlacion": coef}
+        frames.append(
+            {
+                "frame": indice,
+                "tiempo_s": tiempo_s,
+                "carga_n": carga_n,
+                "puntos": puntos,
+                "coef_correlacion": resultado.coef_correlacion_medio if resultado else 1.0,
+                "nodos_perdidos": resultado.nodos_perdidos if resultado else 0,
+            }
+        )
+
+    registrar(indice_ref, 0.0, ref_frame, None)
     try:
         for k, (indice, tiempo_s, frame) in enumerate(muestras, 1):
             if progreso:
                 progreso(k, total)
             imagen_def = cv2.cvtColor(frame, cv2.COLOR_BGR2GRAY)
-            try:
-                resultado = procesar_par_frames(
-                    imagen_ref, imagen_def, geometria, probeta.mm_por_px, cfg.subset_size, cfg.search_range
-                )
-            except ValueError:
-                no_rastreados += 1
-                continue
-            ultimo_campo = resultado.campo
-
-            carga_n = math.nan
-            if cfg.fuente_carga == "ocr":
-                try:
-                    carga_n = extract_load_value(frame, cfg.roi_carga)
-                except Exception:
-                    fallos_ocr += 1  # se descarta el punto; nunca se reemplaza por 0
-
-            medida = math.nan
-            if ubicaciones is not None:
-                desplaz = [interpolar_desplazamiento(u, resultado.desplazamientos_mm) for u in ubicaciones]
-                medida = ensayo.medir(puntos_ensayo_mm, desplaz, cfg.parametros_ensayo)
-
-            frames.append(
-                {
-                    "frame": indice,
-                    "tiempo_s": tiempo_s,
-                    "u_mm": resultado.u_mm_centro,
-                    "v_mm": resultado.v_mm_centro,
-                    "eps_xx": resultado.campo.eps_xx_medio,
-                    "eps_yy": resultado.campo.eps_yy_medio,
-                    "eps_xy": resultado.campo.eps_xy_medio,
-                    "carga_n": carga_n,
-                    "medida_ensayo": medida,
-                    "coef_correlacion": resultado.coef_correlacion_medio,
-                    "nodos_perdidos": resultado.nodos_perdidos,
-                }
-            )
+            resultado = rastreador.procesar(imagen_def)
+            fuera_del_contorno += bool(resultado.fuera_del_contorno)
+            if any(resultado.nodos):
+                ultima = imagen_def, resultado
+            registrar(indice, tiempo_s, frame, resultado)
     except FuenteError as exc:
         raise AnalisisError(str(exc)) from exc
-    if not frames:
+    if ultima is None:
         raise AnalisisError("No fue posible rastrear ninguna imagen; revisa el subset y el rango de busqueda")
-    if no_rastreados:
-        advertencias.append(f"{no_rastreados} imagenes no se pudieron rastrear y se omitieron")
+    if fuera_del_contorno:
+        advertencias.append(
+            f"En {fuera_del_contorno} imagenes parte de la probeta salio del contorno auxiliar y esas lecturas se "
+            f"descartaron; repite con un desplazamiento maximo mayor que {cfg.desplazamiento_max_mm:g} mm"
+        )
+    for nombre in nombres:
+        perdidas = sum(1 for f in frames if not math.isfinite(f["puntos"][nombre]["x"]))
+        if perdidas and nombre not in sin_textura:
+            advertencias.append(f"{nombre}: sin lectura en {perdidas} de {len(frames)} imagenes; quedan vacias en la curva")
     output_dir.mkdir(parents=True, exist_ok=True)
 
     # Carga
@@ -288,36 +292,19 @@ def ejecutar_analisis(
         if descartados:
             advertencias.append(f"{descartados} imagenes caen fuera del registro de la maquina; su carga queda nula")
 
-    for f in frames:
-        f["esfuerzo_mpa"] = probeta.calcular_esfuerzo(f["carga_n"])
-        f["respuesta_ensayo"] = ensayo.calcular_respuesta(f["carga_n"], probeta.area_mm2, cfg.parametros_ensayo)
     carga_info["frames_con_carga"] = sum(1 for f in frames if math.isfinite(f["carga_n"]))
 
-    # Mapas de deformacion de la ultima imagen
-    for componente in ("xx", "yy", "xy"):
-        guardar_mapa(
-            imagen_ref,
-            geometria.nodos,
-            ultimo_campo.triangulos,
-            getattr(ultimo_campo, f"eps_{componente}"),
-            f"Deformacion {componente.upper()} (ultima imagen)",
-            output_dir / f"mapa_{componente}.jpg",
-        )
+    # Vistas de la malla: inicial y deformada en la ultima imagen con lecturas
+    guardar_vista(imagen_ref, geometria, auxiliar, nombres, None, output_dir / "malla_inicial.jpg")
+    guardar_vista(ultima[0], geometria, auxiliar, nombres, ultima[1].nodos, output_dir / "malla_final.jpg")
 
-    columna = lambda clave: [f[clave] for f in frames]
-    datos_ensayo = None
-    if ubicaciones is not None:
-        datos_ensayo = {
-            **ensayo.describir(),
-            "parametros": cfg.parametros_ensayo,
-            "curva": {"x": columna("medida_ensayo"), "y": columna("respuesta_ensayo")},
-            "ajuste": None,
-        }
-        if cfg.ajuste:
-            try:
-                datos_ensayo["ajuste"] = ajuste_lineal(columna("medida_ensayo"), columna("respuesta_ensayo"), **cfg.ajuste)
-            except ValueError as exc:
-                advertencias.append(f"No se pudo calcular el ajuste lineal: {exc}")
+    cargas = [f["carga_n"] for f in frames]
+    curvas = []
+    maximos = {}
+    for nombre in nombres:
+        serie_punto = [f["puntos"][nombre] for f in frames]
+        curvas.append({"punto": nombre, "x": [p[componente] for p in serie_punto], "y": cargas})
+        maximos[nombre] = {c: _max_absoluto([p[c] for p in serie_punto]) for c in COMPONENTES}
 
     pedidos, reales = info_fuente["datos_por_segundo_pedidos"], info_fuente["datos_por_segundo_reales"]
     if math.isfinite(reales) and reales < 0.9 * pedidos:
@@ -329,15 +316,12 @@ def ejecutar_analisis(
 
     return {
         "frames": frames,
-        "curva_desplaz_carga": {"x": columna("v_mm"), "y": columna("carga_n")},
-        "curva_esfuerzo_strain": {"x": columna("eps_yy"), "y": columna("esfuerzo_mpa")},
-        "ensayo": datos_ensayo,
-        "mapa_xx_path": "mapa_xx.jpg",
-        "mapa_yy_path": "mapa_yy.jpg",
-        "mapa_xy_path": "mapa_xy.jpg",
-        "esfuerzo_max_mpa": _max_finito(columna("esfuerzo_mpa")),
-        "strain_max": _max_finito([abs(v) for v in columna("eps_yy")]),
-        "coef_correlacion_medio": float(np.mean(columna("coef_correlacion"))),
+        "componente": componente,
+        "curvas_carga_desplazamiento": curvas,  # x: desplazamiento de la componente elegida (mm), y: carga (N)
+        "desplazamiento_max_mm": maximos,
+        "carga_max_n": _max_absoluto(cargas),
+        "vistas": ["malla_inicial.jpg", "malla_final.jpg"],
+        "coef_correlacion_medio": float(np.nanmean([f["coef_correlacion"] for f in frames[1:]])),
         "carga": carga_info,
         "advertencias": advertencias,
         "metadatos": {
@@ -346,26 +330,22 @@ def ejecutar_analisis(
             "parametros": {
                 "subset_size": cfg.subset_size,
                 "search_range": cfg.search_range,
-                "paso_nodos_px": _paso_px(geometria.nodos, cfg.columnas),
+                "correlacion_minima": cfg.correlacion_minima,
             },
             "malla": {
-                "filas": cfg.filas,
-                "columnas": cfg.columnas,
-                "subset_malla_px": cfg.subset_malla,
+                "metodo": "Delaunay ajustada al contorno",
+                "separacion_px": cfg.paso_malla,
                 "nodos_total": len(geometria.nodos),
                 "nodos_validos": geometria.validos.count(True),
                 "triangulos": len(geometria.triangulos),
                 "poligono_px": cfg.poligono,
             },
-            "calibracion": {
-                "long_calibracion_px": cfg.medidas.long_calibracion_px,
-                "long_calibracion_mm": cfg.medidas.long_calibracion_mm,
-                "mm_por_px": probeta.mm_por_px,
-                "ancho_mm": cfg.medidas.ancho_mm,
-                "espesor_mm": cfg.medidas.espesor_mm,
-                "area_mm2": probeta.area_mm2,
-                "long_calibre_mm": cfg.medidas.long_calibre_mm,
+            "contorno_auxiliar": {
+                "desplazamiento_max_mm": cfg.desplazamiento_max_mm,
+                "offset_px": auxiliar.offset_px,
+                "margenes_imagen_mm": {k: v * cfg.mm_por_px for k, v in auxiliar.margenes_px.items()},
             },
+            "calibracion": {"mm_por_px": cfg.mm_por_px},
             "video": info_fuente,
             "carga": {
                 "metodo": cfg.fuente_carga,
@@ -379,7 +359,13 @@ def ejecutar_analisis(
                     "sincronizacion": serie.sincronizacion,
                 },
             },
-            "ensayo": {"tipo": ensayo.tipo, "parametros": cfg.parametros_ensayo, "puntos_px": cfg.puntos_ensayo},
+            "ensayo": {
+                "tipo": ensayo.tipo,
+                "nombre": ensayo.nombre,
+                "componente": componente,
+                "puntos_px": [{"nombre": n, "x": p["x"], "y": p["y"]} for n, p in zip(nombres, cfg.puntos)],
+            },
+            "signos": "x positivo hacia la derecha, y positivo hacia abajo, respecto a la imagen de referencia",
             "limitacion": "DIC 2D con una camara: el movimiento fuera del plano introduce error",
         },
     }
