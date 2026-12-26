@@ -62,9 +62,8 @@ marcar nada (los `config_usada.json` anteriores a la versión 2 no sirven, porqu
    posición. La plantilla se gira con la rotación local de la malla, porque un pórtico que se desplaza también gira.
 3. **Contorno auxiliar.** Es el contorno inicial ampliado hacia afuera. Una lectura fuera de él se descarta, y si la
    probeta se pierde se la busca de nuevo dentro de ese alcance.
-4. **Falla.** Si la superficie alrededor de un nodo cambia tanto que ya no se parece a la imagen de referencia, el nodo
-   se continúa contra la última imagen en la que se leyó bien. Esas lecturas se marcan como `continuada` porque pueden
-   acumular error: si el material se pliega y tapa el punto, siguen la superficie visible en ese lugar.
+4. **Falla.** La comparación es siempre con la imagen inicial. Si la superficie alrededor de un punto cambia tanto que ya no
+   se parece a ella, el punto queda sin lectura: celdas vacías en el Excel y un corte en la curva.
 5. **Resultado.** El desplazamiento de cada punto es el del nodo colocado en él, sin interpolar. Signos: x positivo a la
    derecha, y positivo hacia abajo. Si un punto no se puede leer en una imagen (correlación menor que 0,6), su dato
    queda vacío y se informa en las advertencias.

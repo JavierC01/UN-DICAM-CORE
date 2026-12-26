@@ -104,21 +104,22 @@ def test_probeta_que_desaparece_queda_sin_lectura(tmp_path):
     assert any("sin lectura en 1 de 4" in a for a in data["advertencias"])
 
 
-def test_punto_junto_a_la_falla_se_continua_y_queda_marcado(tmp_path):
+def test_punto_destruido_por_la_falla_queda_sin_lectura(tmp_path):
     angulos = np.linspace(0, MAXIMO / 2, 21)
     video = cv2.VideoWriter(str(tmp_path / "v.avi"), cv2.VideoWriter_fourcc(*"MJPG"), s.FPS, (s.ANCHO, s.ALTO))
     for a, dano in zip(angulos, np.linspace(0, 1, 21)):
         video.write(cv2.cvtColor(s.imagen(a, dano, PUNTOS[0]), cv2.COLOR_GRAY2BGR))
     video.release()
     data = ejecutar_analisis(_config(tmp_path / "v.avi"), tmp_path)
-    lecturas = [f["puntos"]["nudo"]["lectura"] for f in data["frames"]]
-    assert lecturas[0] == "directa" and lecturas[-1] == "continuada" and "sin lectura" not in lecturas
-    assert max(_errores(data, angulos)) < 1.0  # mm; medio pixel
-    assert any(a.startswith("nudo: desde t") for a in data["advertencias"])
+    x = {n: [f["puntos"][n]["x"] for f in data["frames"]] for n in ("nudo", "extremo")}
+    assert math.isfinite(x["nudo"][5]) and math.isnan(x["nudo"][-1])
+    assert all(map(math.isfinite, x["extremo"]))  # los puntos sanos no se afectan
+    assert max(e for e in _errores(data, angulos) if math.isfinite(e)) < 1.0  # mm; medio pixel
+    assert any(a.startswith("nudo: sin lectura") for a in data["advertencias"])
 
     libro = load_workbook(io.BytesIO(exportar_excel(data, "P-01")))
     assert libro.sheetnames == ["Resumen", "nudo", "extremo", "base"]
-    assert libro["nudo"].cell(22, 8).value == "continuada"
+    assert libro["nudo"].cell(22, 4).value is None
 
 
 def test_excel_por_punto(ciclo):

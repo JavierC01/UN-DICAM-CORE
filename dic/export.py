@@ -35,16 +35,8 @@ def exportar_csv(data: dict) -> str:
                 f"{nombre}_uy_mm": p["y"],
                 f"{nombre}_resultante_mm": p["resultante"],
                 f"{nombre}_correlacion": p["coef_correlacion"],
-                f"{nombre}_lectura": p["lectura"],
             }
-        filas.append(
-            fila
-            | {
-                "correlacion_malla": f["coef_correlacion"],
-                "nodos_perdidos": f["nodos_perdidos"],
-                "nodos_continuados": f["nodos_continuados"],
-            }
-        )
+        filas.append(fila | {"correlacion_malla": f["coef_correlacion"], "nodos_perdidos": f["nodos_perdidos"]})
     return "\n".join(encabezado) + "\n" + pd.DataFrame(filas).to_csv(index=False)
 
 

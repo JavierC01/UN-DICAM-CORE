@@ -12,7 +12,7 @@ from openpyxl.utils import get_column_letter
 ENCABEZADO = PatternFill("solid", fgColor="D9E2F3")
 COLUMNAS = [
     "Imagen", "Tiempo [s]", "Carga [N]", "Desplaz. horizontal [mm]", "Desplaz. vertical [mm]", "Resultante [mm]",
-    "Correlacion", "Tipo de lectura",
+    "Correlacion",
 ]
 COLUMNA_COMPONENTE = {"x": 4, "y": 5, "resultante": 6}
 COLORES = ("1F77B4", "FF7F0E", "2CA02C", "D62728", "9467BD", "8C564B", "E377C2", "7F7F7F")
@@ -71,10 +71,10 @@ def exportar_excel(data: dict, id_probeta: str = "") -> bytes:
         resumen.cell(resumen.max_row, 1).font = Font(name="Calibri", bold=True)
     resumen.append(())
     resumen.append(
-        ("Punto", "Maximo horizontal [mm]", "Maximo vertical [mm]", "Resultante maxima [mm]", "Lecturas directas",
-         "Lecturas continuadas", "Sin lectura")
+        ("Punto", "Maximo horizontal [mm]", "Maximo vertical [mm]", "Resultante maxima [mm]", "Imagenes leidas",
+         "Sin lectura")
     )
-    _encabezar(resumen, resumen.max_row, 7)
+    _encabezar(resumen, resumen.max_row, 6)
 
     general = _grafico(titulo, *ejes)
     usados = {"resumen"}
@@ -82,12 +82,10 @@ def exportar_excel(data: dict, id_probeta: str = "") -> bytes:
         hoja = libro.create_sheet(_nombre_hoja(nombre, usados))
         hoja.append(COLUMNAS)
         _encabezar(hoja, 1, len(COLUMNAS))
-        tipos = {"directa": 0, "continuada": 0, "sin lectura": 0}
         for f in data["frames"]:
             p = f["puntos"][nombre]
-            tipos[p["lectura"]] += 1
             valores = (f["frame"], f["tiempo_s"], f["carga_n"], p["x"], p["y"], p["resultante"], p["coef_correlacion"])
-            hoja.append([*map(_celda, valores), p["lectura"]])
+            hoja.append([*map(_celda, valores)])
         ultima = hoja.max_row
         for c, formato in ((2, "0.00"), (3, "0.0"), (4, "0.000"), (5, "0.000"), (6, "0.000"), (7, "0.000")):
             for fila in range(2, ultima + 1):
@@ -112,23 +110,23 @@ def exportar_excel(data: dict, id_probeta: str = "") -> bytes:
             serie.graphicalProperties.line.solidFill = COLORES[n % len(COLORES)]
             serie.graphicalProperties.line.width = 19000
             grafico.series.append(serie)
-        hoja.add_chart(propio, "J2")
-        resumen.append([nombre, *(_celda(maximos[c]) for c in ("x", "y", "resultante")), *tipos.values()])
+        hoja.add_chart(propio, "I2")
+        leidas = sum(1 for f in data["frames"] if math.isfinite(f["puntos"][nombre]["x"]))
+        resumen.append([nombre, *(_celda(maximos[c]) for c in ("x", "y", "resultante")), leidas, len(data["frames"]) - leidas])
         for c in (2, 3, 4):
             resumen.cell(resumen.max_row, c).number_format = "0.000"
 
     resumen.append(())
-    notas = ["Lectura continuada: la superficie cambio tanto que se comparo con una imagen reciente y no con la inicial."]
-    for nota in notas + [f"Advertencia: {a}" for a in data["advertencias"]]:
+    for nota in [f"Advertencia: {a}" for a in data["advertencias"]]:
         resumen.append((nota,))
         fila = resumen.max_row
-        resumen.merge_cells(start_row=fila, start_column=1, end_row=fila, end_column=7)
+        resumen.merge_cells(start_row=fila, start_column=1, end_row=fila, end_column=6)
         resumen.cell(fila, 1).alignment = Alignment(wrap_text=True, vertical="top")
-        resumen.row_dimensions[fila].height = 15 * (1 + len(nota) // 105)
+        resumen.row_dimensions[fila].height = 15 * (1 + len(nota) // 90)
     resumen.column_dimensions["A"].width = 20
-    for c in "BCDEFG":
+    for c in "BCDEF":
         resumen.column_dimensions[c].width = 16
-    resumen.add_chart(general, "I2")
+    resumen.add_chart(general, "H2")
 
     buffer = io.BytesIO()
     libro.save(buffer)
