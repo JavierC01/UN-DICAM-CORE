@@ -30,12 +30,20 @@ def giro(angulo: float) -> np.ndarray:
     return np.array([[c, -s, bx - c * bx + s * by], [s, c, by - s * bx - c * by]])
 
 
-def imagen(angulo: float) -> np.ndarray:
-    """Portico girado sobre un fondo fijo con otra textura."""
+def imagen(angulo: float, dano: float = 0.0, centro: dict[str, float] | None = None) -> np.ndarray:
+    """Portico girado sobre un fondo fijo con otra textura.
+
+    `dano` (0 a 1) reemplaza poco a poco la textura alrededor de `centro`, como una falla que destruye la superficie.
+    """
     m = giro(angulo)
     mascara = np.zeros((ALTO, ANCHO), np.uint8)
     cv2.fillPoly(mascara, [np.array(CONTORNO, np.int32)], 255)
-    pieza = cv2.warpAffine(_textura(1, 140), m, (ANCHO, ALTO), flags=cv2.INTER_CUBIC)
+    textura = _textura(1, 140)
+    if dano:
+        y, x = np.mgrid[0:ALTO, 0:ANCHO]
+        peso = dano * (np.hypot(x - centro["x"], y - centro["y"]) < 45)
+        textura = (textura * (1 - peso) + _textura(3, 140) * peso).astype(np.uint8)
+    pieza = cv2.warpAffine(textura, m, (ANCHO, ALTO), flags=cv2.INTER_CUBIC)
     donde = cv2.warpAffine(mascara, m, (ANCHO, ALTO), flags=cv2.INTER_NEAREST)
     return np.where(donde > 0, pieza, _textura(2, 90))
 

@@ -39,6 +39,7 @@ from dic.fuentes import (
 from dic.cargas.importador import UNIDADES_CARGA, UNIDADES_TIEMPO, ImportacionCargaError, extraer_serie, leer_tabla
 from dic.consola import pedir_float, pedir_int, pedir_opcion, pedir_si_no, pedir_texto
 from dic.ensayos import COMPONENTES, ENSAYOS, obtener_ensayo
+from dic.excel import exportar_excel
 from dic.export import exportar_csv, exportar_jpg, exportar_pdf
 from dic.interactivo import marcar_rectangulo
 from dic.mallado import definir_contorno_auxiliar, elegir_puntos, identificar_probeta
@@ -107,7 +108,7 @@ def asistente() -> dict:
 
     paso(5, "Contorno de la probeta y malla de Delaunay")
     subset = pedir_int("Tamano de subset de correlacion (px, impar recomendado)", 31, 9, 201)
-    malla, geometria = identificar_probeta(frame, subset)
+    malla, geometria = identificar_probeta(frame, subset, cal.mm_por_px)
 
     paso(6, "Contorno auxiliar para desplazamientos grandes")
     maximo_mm, auxiliar = definir_contorno_auxiliar(frame, geometria, cal.mm_por_px, ensayo.desplazamiento_max_mm)
@@ -353,6 +354,7 @@ def main() -> int:
     (salida / "config_usada.json").write_text(json.dumps(cfg, ensure_ascii=False, indent=2), encoding="utf-8")
     (salida / "resultados.json").write_text(json.dumps(sin_nan(data), ensure_ascii=False, indent=1), encoding="utf-8")
     (salida / "resultados.csv").write_text(exportar_csv(data), encoding="utf-8")
+    (salida / "desplazamientos.xlsx").write_bytes(exportar_excel(data, cfg["id_probeta"]))
     (salida / "resumen.jpg").write_bytes(exportar_jpg(data, salida))
     (salida / "reporte.pdf").write_bytes(exportar_pdf(data, salida, cfg["id_probeta"]))
 

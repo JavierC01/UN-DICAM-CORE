@@ -31,8 +31,9 @@ El asistente pregunta paso a paso (Enter acepta el valor entre `[corchetes]`):
 3. **Tipo de ensayo**: tracción, compresión, flexión, cortante/conexión o pórtico. Solo cambia los valores sugeridos.
 4. **Calibración**: marca con el mouse dos puntos cuya distancia real conozcas y escribe esa distancia en mm.
    La herramienta calcula px/mm y muestra la línea para confirmar.
-5. **Contorno y malla de Delaunay**: contornea la probeta siguiendo su borde y elige la separación entre nodos. Los
-   nodos rojos no se pueden rastrear (poca textura).
+5. **Contorno y malla de Delaunay**: contornea la probeta siguiendo su borde y elige el nivel de detalle (bajo, medio,
+   alto, muy alto o una separación en mm). El asistente muestra cuántos nodos tiene cada nivel. Más detalle ubica mejor
+   la falla, pero tarda más. Los nodos rojos no se pueden rastrear (poca textura).
 6. **Contorno auxiliar**: escribe el desplazamiento máximo esperado en mm, con algo de margen (300 mm sugeridos para un
    pórtico que llega a 250 mm). La herramienta avisa si ese espacio no cabe en la imagen.
 7. **Puntos a medir**: marca los puntos que necesites (P1, P2, ...) y elige qué desplazamiento va en la curva:
@@ -44,7 +45,7 @@ El asistente pregunta paso a paso (Enter acepta el valor entre `[corchetes]`):
 En las ventanas: clic izquierdo agrega un punto, clic derecho o Backspace deshace, Enter acepta, R repite la vista previa
 y Esc cancela.
 
-Resultados en `resultados/<id>_<fecha>/`: `resultados.csv`, `resultados.json`, `reporte.pdf`, `resumen.jpg` (curva carga
+Resultados en `resultados/<id>_<fecha>/`: `desplazamientos.xlsx` (un resumen y una hoja por punto con su curva), `resultados.csv`, `resultados.json`, `reporte.pdf`, `resumen.jpg` (curva carga
 vs desplazamiento), `malla_inicial.jpg`, `malla_final.jpg` y `config_usada.json`. Para repetir un análisis sin volver a
 marcar nada (los `config_usada.json` anteriores a la versión 2 no sirven, porque medían deformaciones):
 
@@ -61,7 +62,10 @@ marcar nada (los `config_usada.json` anteriores a la versión 2 no sirven, porqu
    posición. La plantilla se gira con la rotación local de la malla, porque un pórtico que se desplaza también gira.
 3. **Contorno auxiliar.** Es el contorno inicial ampliado hacia afuera. Una lectura fuera de él se descarta, y si la
    probeta se pierde se la busca de nuevo dentro de ese alcance.
-4. **Resultado.** El desplazamiento de cada punto es el del nodo colocado en él, sin interpolar. Signos: x positivo a la
+4. **Falla.** Si la superficie alrededor de un nodo cambia tanto que ya no se parece a la imagen de referencia, el nodo
+   se continúa contra la última imagen en la que se leyó bien. Esas lecturas se marcan como `continuada` porque pueden
+   acumular error: si el material se pliega y tapa el punto, siguen la superficie visible en ese lugar.
+5. **Resultado.** El desplazamiento de cada punto es el del nodo colocado en él, sin interpolar. Signos: x positivo a la
    derecha, y positivo hacia abajo. Si un punto no se puede leer en una imagen (correlación menor que 0,6), su dato
    queda vacío y se informa en las advertencias.
 
@@ -81,6 +85,7 @@ marcar nada (los `config_usada.json` anteriores a la versión 2 no sirven, porqu
 | `dic/cargas/` | Importación y sincronización de la carga de la máquina |
 | `dic/ocr.py` | Lectura de carga por OCR |
 | `dic/mapas.py`, `export.py` | Vistas de la malla y exportación CSV/PDF/JPG |
+| `dic/excel.py` | Excel de desplazamientos por punto |
 | `dic/interactivo.py`, `consola.py` | Ventanas de marcación y preguntas por consola |
 | `tests/` | Pruebas con videos sintéticos (`pip install pytest`, luego `python -m pytest`) |
 | `videos/`, `cargas/` | Carpetas sugeridas para los videos y los archivos de la máquina |

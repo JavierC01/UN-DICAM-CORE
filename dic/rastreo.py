@@ -51,9 +51,13 @@ def _se_cruza(vertices: list[tuple[int, int]]) -> bool:
     return False
 
 
-def paso_sugerido(poligono: list[Punto], subset_size: int) -> int:
-    """Separacion que da unos 80 nodos, sin bajar de medio subset (mas densa no aporta informacion nueva)."""
-    return int(max(subset_size // 2, 5, round(math.sqrt(area_poligono(poligono) / 80))))
+NIVELES_DETALLE = {"bajo": 80, "medio": 200, "alto": 500, "muy_alto": 1000}  # nodos aproximados
+
+
+def separacion_para(poligono: list[Punto], detalle: str) -> int:
+    """Separacion entre nodos (px) que da aproximadamente los nodos del nivel de detalle."""
+    # en una red de triangulos equilateros de lado s, cada nodo ocupa s^2 * sqrt(3) / 2
+    return max(5, round(math.sqrt(area_poligono(poligono) / NIVELES_DETALLE[detalle] * 2 / math.sqrt(3))))
 
 
 # ----------------------------------------------------------------------------- malla de Delaunay

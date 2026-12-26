@@ -223,12 +223,15 @@ def ejecutar_analisis(
         puntos = {}
         for nombre, i in zip(nombres, geometria.puntos):
             lectura = resultado.nodos[i] if resultado else None
-            ux, uy, coef = math.nan, math.nan, math.nan
+            ux, uy, coef, tipo = math.nan, math.nan, math.nan, "sin lectura"
             if lectura:
                 ux, uy, coef = lectura.u_px * cfg.mm_por_px, lectura.v_px * cfg.mm_por_px, lectura.coef_correlacion
+                tipo = "continuada" if lectura.continuada else "directa"
             elif resultado is None and geometria.validos[i]:
-                ux, uy, coef = 0.0, 0.0, 1.0  # imagen de referencia: desplazamiento cero por definicion
-            puntos[nombre] = {"x": ux, "y": uy, "resultante": math.hypot(ux, uy), "coef_correlacion": coef}
+                ux, uy, coef, tipo = 0.0, 0.0, 1.0, "directa"  # imagen de referencia: desplazamiento cero por definicion
+            puntos[nombre] = {
+                "x": ux, "y": uy, "resultante": math.hypot(ux, uy), "coef_correlacion": coef, "lectura": tipo
+            }
         frames.append(
             {
                 "frame": indice,
@@ -237,6 +240,7 @@ def ejecutar_analisis(
                 "puntos": puntos,
                 "coef_correlacion": resultado.coef_correlacion_medio if resultado else 1.0,
                 "nodos_perdidos": resultado.nodos_perdidos if resultado else 0,
+                "nodos_continuados": resultado.nodos_continuados if resultado else 0,
             }
         )
 
@@ -264,6 +268,12 @@ def ejecutar_analisis(
         perdidas = sum(1 for f in frames if not math.isfinite(f["puntos"][nombre]["x"]))
         if perdidas and nombre not in sin_textura:
             advertencias.append(f"{nombre}: sin lectura en {perdidas} de {len(frames)} imagenes; quedan vacias en la curva")
+        continuadas = [f["tiempo_s"] for f in frames if f["puntos"][nombre]["lectura"] == "continuada"]
+        if continuadas:
+            advertencias.append(
+                f"{nombre}: desde t = {continuadas[0]:.4g} s la superficie cambio (falla cercana) y {len(continuadas)} "
+                "lecturas se continuaron con imagenes recientes; son menos precisas"
+            )
     output_dir.mkdir(parents=True, exist_ok=True)
 
     # Carga

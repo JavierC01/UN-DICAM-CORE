@@ -2,7 +2,15 @@ import numpy as np
 import pytest
 import sintetico as s
 
-from dic.rastreo import area_poligono, construir_malla, contorno_auxiliar, generar_mascara, mallar_delaunay
+from dic.rastreo import (
+    NIVELES_DETALLE,
+    area_poligono,
+    construir_malla,
+    contorno_auxiliar,
+    generar_mascara,
+    mallar_delaunay,
+    separacion_para,
+)
 
 FORMAS = {
     "medio_portico": s.poligono(),
@@ -25,6 +33,11 @@ def test_la_malla_cubre_exactamente_el_contorno(forma, paso):
     poligono = FORMAS[forma]
     nodos, triangulos, _, _ = mallar_delaunay(poligono, paso)
     assert sum(_area(nodos, t) for t in triangulos) == pytest.approx(area_poligono(poligono), rel=0.005)
+
+
+def test_mas_detalle_da_mas_nodos():
+    nodos = [len(mallar_delaunay(s.poligono(), separacion_para(s.poligono(), n))[0]) for n in NIVELES_DETALLE]
+    assert nodos == sorted(set(nodos)) and nodos[-1] > 5 * nodos[0]
 
 
 def test_cada_punto_elegido_es_un_nodo():
