@@ -6,6 +6,8 @@ Clic izquierdo: agregar punto | Clic derecho o Backspace: deshacer | Enter: acep
 import cv2
 import numpy as np
 
+from dic.rastreo import ContornoAuxiliar, GeometriaMalla
+
 _MAX_LADO = 1000  # la ventana se escala para caber en pantalla; las coordenadas devueltas son del frame original
 
 
@@ -96,18 +98,40 @@ def confirmar(imagen: np.ndarray, titulo: str) -> bool:
 
 def dibujar_malla(
     frame: np.ndarray,
-    poligono: list[dict[str, float]],
-    nodos: list[dict[str, float]],
-    validos: list[bool],
-    triangulos: list[tuple[int, int, int]],
+    geometria: GeometriaMalla,
+    auxiliar: ContornoAuxiliar | None = None,
+    nombres: list[str] | None = None,
+    lecturas: list | None = None,
 ) -> np.ndarray:
-    """Poligono de la probeta (amarillo), triangulos (verde), nodos validos (verde) e invalidos (rojo)."""
+    """Malla (verde), contorno (amarillo), contorno auxiliar (azul) y puntos elegidos (magenta).
+
+    Con `lecturas` dibuja la malla en su posicion deformada y omite los nodos perdidos. Los nodos que no se pueden
+    rastrear salen en rojo.
+    """
     img = cv2.cvtColor(frame, cv2.COLOR_GRAY2BGR) if frame.ndim == 2 else frame.copy()
     g = max(1, int(max(img.shape[:2]) / 700))
-    pts = lambda idx: np.array([[int(nodos[i]["x"]), int(nodos[i]["y"])] for i in idx], dtype=np.int32)
-    cv2.polylines(img, [np.array([[int(p["x"]), int(p["y"])] for p in poligono], dtype=np.int32)], True, (0, 255, 255), g)
-    for tri in triangulos:
-        cv2.polylines(img, [pts(tri)], True, (0, 200, 0), g)
-    for n, v in zip(nodos, validos):
-        cv2.circle(img, (int(n["x"]), int(n["y"])), 3 * g, (0, 220, 0) if v else (0, 0, 255), -1)
+    xy = []
+    for i, n in enumerate(geometria.nodos):
+        l = lecturas[i] if lecturas else None
+        if lecturas and l is None:
+            xy.append(None)
+        else:
+            xy.append((round(n["x"] + (l.u_px if l else 0)), round(n["y"] + (l.v_px if l else 0))))
+
+    if auxiliar:
+        cv2.polylines(img, [np.array([[p["x"], p["y"]] for p in auxiliar.poligono], dtype=np.int32)], True, (255, 120, 0), 2 * g)
+    for tri in geometria.triangulos:
+        if all(xy[i] for i in tri):
+            cv2.polylines(img, [np.array([xy[i] for i in tri], dtype=np.int32)], True, (0, 200, 0), g)
+    for a, b in zip(geometria.borde, geometria.borde[1:] + geometria.borde[:1]):
+        if xy[a] and xy[b]:
+            cv2.line(img, xy[a], xy[b], (0, 255, 255), g)
+    for p, valido in zip(xy, geometria.validos):
+        if p:
+            cv2.circle(img, p, 2 * g, (0, 220, 0) if valido else (0, 0, 255), -1)
+    for i, nombre in zip(geometria.puntos, nombres or []):
+        if xy[i]:
+            cv2.circle(img, xy[i], 5 * g, (255, 0, 255), -1)
+            for color, grosor in (((0, 0, 0), 4 * g), ((255, 255, 255), g)):
+                cv2.putText(img, nombre, (xy[i][0] + 8 * g, xy[i][1] - 8 * g), cv2.FONT_HERSHEY_SIMPLEX, 0.6 * g, color, grosor)
     return img
